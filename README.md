@@ -104,3 +104,61 @@ GET  /v1/machines/m_test
 - `.github/workflows/keepalive.yml` — `*/5 * * * *`, the only workflow with the InstaBox secret
 - `.github/workflows/heartbeat.yml` — weekly empty commit, `contents: write`
 - `deploy.sh` — create repo, push, set secrets
+
+## Deployed state — 2026-11-27
+
+Live at **https://github.com/blacklorddev15/instabox-sentinel** (public).
+
+| Item | Verified value |
+| --- | --- |
+| Workflows | `keep-alexaxmd-awake` (id 433142760) and `heartbeat` (id 433142758), both `active` |
+| Secret | `INSTABOX_API_KEY`, created 20:40:27Z, rendered as `***` in logs |
+| First run | `workflow_dispatch`, completed **success** in ~20 s |
+| Real recycle | run 46065832906: `run age 3 min … pausing on purpose` → `recycled -> running (resume HTTP 202)` → `knock …/health HTTP 200`, total **12 s** |
+
+Machine evidence for that recycle, from the InstaBox API: `runStartedAt` moved
+`20:44:xx` → **`2026-11-27T20:46:07.829Z`** with `cooldown=None` and `/health` still `sessions: 1`.
+
+### The bug the first live test found
+
+The very first forced recycle **failed in production**:
+
+```
+action: "error"   error: "fetch failed"      → ALERT: 1 machine(s) could not be brought up
+machine: state=suspended  runStartedAt=None
+```
+
+A single transient network error from the GitHub runner, landing *after* the successful `suspend`
+and *before* the `resume`, left the box paused. Nothing inside it could fix that; it sat suspended
+for about two minutes until resumed by hand.
+
+Two changes, both proven afterwards:
+
+1. `retry()` wraps every API call — 4 attempts, linear backoff, retries thrown errors *and* HTTP
+   5xx/429. Against a stub that returned 500, 500, 200 to `resume`: 3 attempts, `recycled`, exit 0.
+2. `recycle()` no longer has any path from "suspended by us" to "return" without a resume. The
+   wait-for-pause is inside its own `try`, and the resume is a 5-attempt loop. If all 5 fail the run
+   exits non-zero and alerts with `IS LEFT SUSPENDED`, so the next scheduled run picks it up as a
+   plain revive.
+
+### Forcing a recycle by hand
+
+Actions → `keep-alexaxmd-awake` → **Run workflow** → set `recycle_after_min` to `0`. Or:
+
+```bash
+gh workflow run keepalive.yml -f recycle_after_min=0   # actually: gh workflow run
+```
+
+### Not yet observed
+
+The `*/5 * * * *` schedule had not produced a run by 20:56 (6 minutes past the 20:50 boundary), and
+`GET /repos/.../actions/workflows/{id}/schedule` returns 404 for both workflows. GitHub delays
+scheduled runs, most often by several minutes, and the `workflow_dispatch` path proves the script and
+the secret work. Until a run with `event = schedule` appears in `gh run list`, the cron is *configured
+but unproven* — check with:
+
+```bash
+gh run list --repo blacklorddev15/instabox-sentinel --limit 10
+```
+
+Until then the Cloudflare Worker remains the primary recycler and this is the backup.
