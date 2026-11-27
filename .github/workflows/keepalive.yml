@@ -16,6 +16,11 @@ on:
   schedule:
     - cron: "*/5 * * * *"
   workflow_dispatch:
+    inputs:
+      recycle_after_min:
+        description: "Recycle once the current run is this many minutes old. Set 0 to force a recycle right now."
+        required: false
+        default: "80"
 
 permissions: {}
 
@@ -40,7 +45,7 @@ jobs:
           MONITOR_URLS: https://3001-agq7wpealhzjdkyhdowfwncxaq.instabox.tech
           # Free-plan runs are capped at 120 minutes and, measured, do NOT grow with activity.
           # Recycling at 80 leaves 40 minutes of slack for GitHub's cron delays.
-          RECYCLE_AFTER_MIN: "80"
+          RECYCLE_AFTER_MIN: ${{ inputs.recycle_after_min || '80' }}
           MAX_RUN_MIN: "120"
           # Only needed if the published port is switched to private. If you set it here, also set
           # PORT_TOKEN on the instabox-watchdog Worker, or its keep-alive ping starts getting 401 and
