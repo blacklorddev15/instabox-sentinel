@@ -66,8 +66,40 @@ async function api(path, method) {
   }
 }
 
+// One transient network error must never decide whether the bot's machine stays up. GitHub runners
+// do hit "fetch failed", and one landing between suspend and resume leaves the machine paused with
+// nothing to bring it back. The idempotency key lives inside api(), generated per logical call, so a
+// retry here cannot fire the same action twice on the server.
+async function retry(fn, tries) {
+  const max = tries || 4;
+  let last;
+  for (let t = 0; t < max; t++) {
+    try {
+      const r = await fn();
+      if (!r.ok && (r.status >= 500 || r.status === 429) && t < max - 1) {
+        last = r;
+        await sleep(2000 * (t + 1));
+        continue;
+      }
+      return r;
+    } catch (e) {
+      last = e;
+      log(`attempt ${t + 1} of ${max} failed: ${e?.message}`);
+      if (t < max - 1) {
+        await sleep(2000 * (t + 1));
+        continue;
+      }
+      throw e;
+    }
+  }
+  return last;
+}
+
+const apiRetry = (path, method, tries) => retry(() => api(path, method), tries);
+
+
 async function read(id) {
-  const r = await api(`/machines/${id}`);
+  const r = await apiRetry(`/machines/${id}`);
   if (!r.ok || !r.body) return null;
   const m = r.body.machine || r.body;
   return {
@@ -82,7 +114,12 @@ async function read(id) {
 async function waitState(id, wanted, timeoutMs) {
   const until = Date.now() + timeoutMs;
   while (Date.now() < until) {
-    const m = await read(id);
+    let m = null;
+    try {
+      m = await read(id);
+    } catch (e) {
+      log(`${id} state read failed: ${e?.message}`);
+    }
     if (m && wanted.includes(m.state)) return true;
     await sleep(4000);
   }
@@ -94,30 +131,48 @@ const waitRunning = (id) => waitState(id, ["running"], WAIT);
 // resume, then wake, then start: which one is legal depends on why it stopped, and the API answers
 // 409 for the wrong one, so try them in that order rather than guessing.
 async function reviveWith(id, verb) {
-  const r = await api(`/machines/${id}/${verb}`, "POST");
+  const r = await apiRetry(`/machines/${id}/${verb}`, "POST");
   return { ok: r.ok, status: r.status };
 }
 
 // The deliberate pause + resume. Order matters: wait until the pause has actually landed before
 // resuming, otherwise resume can be refused and the machine is left suspended with nobody to fix it.
 async function recycle(id) {
-  const s = await api(`/machines/${id}/suspend`, "POST");
+  const s = await apiRetry(`/machines/${id}/suspend`, "POST");
   if (!s.ok) {
     await notify(`${id} recycle aborted: suspend returned HTTP ${s.status}`);
     return { id, action: "recycle-failed", status: s.status };
   }
-  if (!(await waitState(id, ["paused", "suspended"], 120000))) {
-    log(`${id} recycle: never saw it paused, trying resume anyway`);
-  }
-  await sleep(4000);
 
-  let r = await api(`/machines/${id}/resume`, "POST");
-  if (!r.ok) r = await api(`/machines/${id}/start`, "POST");
-  if (!r.ok) {
-    await notify(`${id} is stuck: paused for a recycle, then both resume and start failed (HTTP ${r.status})`);
-    return { id, action: "recycle-stuck", status: r.status };
+  // From here the machine is down because WE chose that, so everything below is repeat-until-done.
+  // An exception must never skip the resume: that is precisely how the first live test left the
+  // box suspended for two minutes with nobody able to reach it.
+  try {
+    if (!(await waitState(id, ["paused", "suspended"], 120000))) {
+      log(`${id} recycle: never saw it paused, resuming anyway`);
+    }
+    await sleep(4000);
+  } catch (e) {
+    log(`${id} recycle: waiting for the pause threw (${e?.message}), resuming anyway`);
   }
-  const up = await waitState(id, ["running"], 180000);
+
+  let r = null;
+  for (let t = 0; t < 5; t++) {
+    try {
+      r = await apiRetry(`/machines/${id}/resume`, "POST");
+      if (!r.ok) r = await apiRetry(`/machines/${id}/start`, "POST");
+      if (r && r.ok) break;
+    } catch (e) {
+      log(`${id} recycle: resume attempt ${t + 1} threw (${e?.message})`);
+    }
+    await sleep(5000);
+  }
+  if (!r || !r.ok) {
+    await notify(`${id} IS LEFT SUSPENDED by a recycle and resume/start keep failing (last ${r ? "HTTP " + r.status : "no response"}). The next scheduled run retries it, but go look.`);
+    return { id, action: "recycle-stuck", status: r ? r.status : 0 };
+  }
+
+  const up = await waitState(id, ["running"], 180000).catch(() => false);
   log(`${id} recycled -> ${up ? "running" : "STILL DOWN"} (resume HTTP ${r.status})`);
   if (!up) await notify(`${id} was recycled but has not come back up. Check it.`);
   return { id, action: up ? "recycled" : "recycle-stuck" };
