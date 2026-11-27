@@ -41,6 +41,10 @@ jobs:
         run: node sentinel.mjs
         env:
           INSTABOX_API_KEY: ${{ secrets.INSTABOX_API_KEY }}
+          # Multi-account support. Machines on different InstaBox accounts cannot share one key, so
+          # this optional secret holds a map:  m_aaa=ibk_xxx,m_bbb=ibk_yyy
+          # MACHINE_IDS above may then list machines from any number of accounts.
+          INSTABOX_KEYS: ${{ secrets.INSTABOX_KEYS }}
           MACHINE_IDS: m_agq7wpealhzjdkyhdowfwncxaq
           MONITOR_URLS: https://3001-agq7wpealhzjdkyhdowfwncxaq.instabox.tech
           # Free-plan runs are capped at 120 minutes and, measured, do NOT grow with activity.

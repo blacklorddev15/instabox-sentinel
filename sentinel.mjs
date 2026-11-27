@@ -33,6 +33,23 @@
 
 const API = (process.env.INSTABOX_API_BASE || "https://api.instabox.sh") + "/v1";
 const KEY = process.env.INSTABOX_API_KEY || "";
+const KEYS = (function () {
+  const map = {};
+  for (const pair of String(process.env.INSTABOX_KEYS || "").split(/[,;\n]+/)) {
+    const at = pair.indexOf("=");
+    if (at > 0) map[pair.slice(0, at).trim()] = pair.slice(at + 1).trim();
+  }
+  return map;
+})();
+
+// Two InstaBox accounts cannot share one API key, and MACHINE_IDS can now span accounts. The key is
+// therefore resolved per machine from the id in the path, falling back to INSTABOX_API_KEY so a
+// single-account setup behaves exactly as before.
+function keyFor(path) {
+  const m = /\/machines\/([^/?]+)/.exec(path);
+  if (m && KEYS[m[1]]) return KEYS[m[1]];
+  return KEY;
+}
 const MACHINES = splitList(process.env.MACHINE_IDS || process.env.MACHINE_ID);
 const URLS = splitList(process.env.MONITOR_URLS || process.env.BOT_URL);
 const TOKEN = process.env.PORT_TOKEN || "";
@@ -51,7 +68,7 @@ const log = (...a) => console.log(new Date().toISOString(), ...a);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 async function api(path, method) {
-  const headers = { "X-API-Key": KEY, Accept: "application/json" };
+  const headers = { "X-API-Key": keyFor(path), Accept: "application/json" };
   if (method) {
     // Their docs require an idempotency key on every mutating call.
     headers["Idempotency-Key"] = crypto.randomUUID();
