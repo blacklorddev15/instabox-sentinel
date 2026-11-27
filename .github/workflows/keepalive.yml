@@ -1,0 +1,51 @@
+name: keep-alexaxmd-awake
+
+# GitHub's scheduler is the heartbeat the InstaBox machine cannot provide for itself: nothing running
+# inside a suspended machine can un-suspend it, and a machine that hit its max-run cap refuses every
+# wake call until the cooldown expires.
+#
+# Every run does three things, in this order (see sentinel.mjs):
+#   1. if the machine is down and not in cooldown  -> resume/wake/start it
+#   2. if the run is older than RECYCLE_AFTER_MIN  -> pause + resume on purpose, which owes no
+#      cooldown, instead of letting the 120-minute cap lock the machine for 5-135 minutes
+#   3. knock /health on the published port, which counts as "use" on the free plan
+#
+# Scheduled runs are delayed by several minutes during busy periods, and GitHub does not run them at
+# all if the repo is disabled or the token expires. This is a keeper, not a guarantee.
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+# A revive or recycle takes ~30 s. Group runs so two of them never race on the same machine; an
+# overlapping run queues behind the one in flight.
+concurrency: sentinel
+
+jobs:
+  sentinel:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v7
+
+      # No setup-node step on purpose: the runner already ships Node 22 and sentinel.mjs has zero
+      # dependencies. One fewer moving part in a file that has to run unattended forever.
+      - name: revive if down, recycle before the cap, count as use if up
+        run: node sentinel.mjs
+        env:
+          INSTABOX_API_KEY: ${{ secrets.INSTABOX_API_KEY }}
+          MACHINE_IDS: m_agq7wpealhzjdkyhdowfwncxaq
+          MONITOR_URLS: https://3001-agq7wpealhzjdkyhdowfwncxaq.instabox.tech
+          # Free-plan runs are capped at 120 minutes and, measured, do NOT grow with activity.
+          # Recycling at 80 leaves 40 minutes of slack for GitHub's cron delays.
+          RECYCLE_AFTER_MIN: "80"
+          MAX_RUN_MIN: "120"
+          # Only needed if the published port is switched to private. If you set it here, also set
+          # PORT_TOKEN on the instabox-watchdog Worker, or its keep-alive ping starts getting 401 and
+          # silently stops waking the machine.
+          PORT_TOKEN: ${{ secrets.PORT_TOKEN }}
+          # Optional. Without these a failed revive only shows up as a red run in the Actions tab.
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}

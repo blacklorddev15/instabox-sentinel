@@ -1,0 +1,36 @@
+name: heartbeat
+
+# Why this file exists: GitHub silently disables scheduled workflows in a repository with no activity
+# for 60 days. That is exactly the failure mode of a keeper meant to run for 30+ days - the box keeps
+# running, then one Tuesday the crons just stop and nobody notices until the bot has been down for a
+# week. One empty commit a week keeps the repository "active" and the schedule alive.
+#
+# This uses the built-in GITHUB_TOKEN, so it needs no secret of yours. It is the only workflow in the
+# repo with write permission, and it only ever writes an empty commit.
+on:
+  schedule:
+    # 03:17 UTC Tuesdays. Off the :00 boundary on purpose - scheduled runs at the top of the hour are
+    # the most likely to be delayed, and this repo's real work happens on that boundary.
+    - cron: "17 3 * * 2"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency: heartbeat
+
+jobs:
+  beat:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: true
+
+      - name: empty commit
+        run: |
+          git config user.name "heartbeat[bot]"
+          git config user.email "heartbeat@users.noreply.github.com"
+          git commit --allow-empty -m "heartbeat $(date -u +%Y-%m-%dT%H:%MZ): keep scheduled workflows enabled"
+          git push origin "HEAD:${GITHUB_REF_NAME}"
